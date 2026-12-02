@@ -28,11 +28,13 @@ function headersOf(req): { get(name: string): string | null };
 function hasBody(req): boolean;
 function sendContinueIfAsked(req, res): void;
 function utf8MediaType(header: string | undefined): string | null;
-function acceptsJson(header: string | undefined): boolean;
+function answerMediaType(header: string | undefined, mediaTypes: readonly string[]): string | null;
 
 // The body
 function readBody(req, limit: number): Promise<Buffer | typeof TOO_LARGE>;
 const TOO_LARGE: unique symbol;
+function readMaxRequestBodySize(given: unknown, problems: string[]): number;
+const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
 ```
 
 - **`answerAndClose`** writes the status, headers and body with
@@ -62,14 +64,22 @@ const TOO_LARGE: unique symbol;
   allow has passed.
 - **`utf8MediaType`**: a Content-Type's media type, lowercased, without
   parameters; null when absent or when it names a charset other than UTF-8.
-- **`acceptsJson`**: whether an Accept header lets the answer be
-  `application/json`. The most specific range covering it
-  (`application/json`, then `application/*`, then `*/*`) must have a q above
-  0; a q that isn't a number counts as 0. No header accepts anything.
+- **`answerMediaType`**: the first of `mediaTypes` (in the server's order of
+  preference) that an Accept header lets the answer be, or null. For each,
+  the most specific range covering it (`application/json`, then
+  `application/*`, then `*/*`) must have a q above 0; a q that isn't a number
+  counts as 0. No header lets the answer be the first. A JSON endpoint passes
+  `['application/json']`; the GraphQL surface also passes
+  `application/graphql-response+json`.
 - **`readBody`** reads the body, or gives `TOO_LARGE` as soon as it passes
   `limit` bytes, whether or not a length was stated; reading then stops and
   the request is left paused for an answer that closes the connection. It
   rejects if the request closes before its body ends.
+- **`readMaxRequestBodySize`** reads a service's `maxRequestBodySize`
+  setting: `DEFAULT_MAX_REQUEST_BODY_SIZE` (1 MiB) when it is left out, and a
+  line added to `problems` unless it is a whole number of bytes, at least 1.
+  The host and every surface read the setting with it, so the default and
+  the rule live here only.
 
 Only HTTP/1.1 is in view: over HTTP/2 a refusal would end the stream, not
 the connection.

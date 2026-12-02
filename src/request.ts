@@ -48,6 +48,19 @@ export function sendContinueIfAsked(req: IncomingMessage, res: ServerResponse): 
   res.writeContinue();
 }
 
+/** The largest request body a service accepts unless its settings say otherwise: 1 MiB. */
+export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
+
+/**
+ * A `maxRequestBodySize` setting, or the default when it is left out. Adds a
+ * line to `problems` unless it is a whole number of bytes, at least 1.
+ */
+export function readMaxRequestBodySize(given: unknown, problems: string[]): number {
+  const size = given ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
+  if (!Number.isSafeInteger(size) || (size as number) < 1) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
+  return size as number;
+}
+
 /** What `readBody` gives for a body over its limit. */
 export const TOO_LARGE = Symbol('too large');
 

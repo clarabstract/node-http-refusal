@@ -1,7 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { IncomingMessage } from 'node:http';
-import { answerAndClose, hasBody, headersOf, readBody, requestPath, sendContinueIfAsked, TOO_LARGE } from '../src/index.ts';
+import {
+  answerAndClose,
+  hasBody,
+  headersOf,
+  readBody,
+  readMaxRequestBodySize,
+  requestPath,
+  sendContinueIfAsked,
+  DEFAULT_MAX_REQUEST_BODY_SIZE,
+  TOO_LARGE,
+} from '../src/index.ts';
 import { exchange, head, listen } from './support.ts';
 
 const fake = (headers: IncomingMessage['headers']) => ({ headers }) as IncomingMessage;
@@ -35,6 +45,23 @@ describe('hasBody', () => {
     assert.equal(hasBody(fake({ 'content-length': '0' })), false);
     assert.equal(hasBody(fake({ 'content-length': '3' })), true);
     assert.equal(hasBody(fake({ 'transfer-encoding': 'chunked' })), true);
+  });
+});
+
+describe('readMaxRequestBodySize', () => {
+  it('gives the setting, or 1 MiB when it is left out', () => {
+    const problems: string[] = [];
+    assert.equal(DEFAULT_MAX_REQUEST_BODY_SIZE, 1024 * 1024);
+    assert.equal(readMaxRequestBodySize(undefined, problems), DEFAULT_MAX_REQUEST_BODY_SIZE);
+    assert.equal(readMaxRequestBodySize(1, problems), 1);
+    assert.deepEqual(problems, []);
+  });
+  it('adds a problem for anything but a whole number of bytes, at least 1', () => {
+    for (const given of [0, -1, 1.5, '10', Number.MAX_SAFE_INTEGER + 2]) {
+      const problems: string[] = [];
+      readMaxRequestBodySize(given, problems);
+      assert.deepEqual(problems, ['maxRequestBodySize must be a whole number of bytes, at least 1'], String(given));
+    }
   });
 });
 
