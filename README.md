@@ -93,7 +93,7 @@ server's limits; this package only has what a refusal does.
 | | HTTP/1.1 | HTTP/2 |
 | --- | --- | --- |
 | `answerAndClose` | answers with `Connection: close`, then destroys the connection | answers with no `Connection` header (HTTP/2 forbids it), then resets the request's stream with `NO_ERROR` if the request is still open |
-| `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included, whether that is on trailers or on the headers of a HEAD's answer): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
+| `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included, whether that is on trailers or on the headers; for a HEAD, call it after the answer is ended): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
 | `takeRequestInTurn` | one request at a time on a connection, at most 8 waiting | runs each stream at once: streams are independent, and the server's `maxConcurrentStreams` bounds them |
 | `sendContinueIfAsked` | `100 Continue` | the same |
 | everything else | | the same (`hasBody` still reads only `Content-Length` and `Transfer-Encoding`, so a body with no stated length on an HTTP/2 request isn't noticed) |
@@ -138,14 +138,28 @@ package's). Two things found on the way, on Node 26:
   comes and the server keeps it. Resuming the request after the reset drops
   those bytes (one window at most) and lets it go; a test pins that.
 
-**An answer that ends with its headers** (to a HEAD, a 204, 205 or 304, or
-one ended with nothing written) has no trailers, and a HEAD's stream has no
-`finish` before it closes. For those the only sign that the answer is out is
-the call to `res.end()`, so over HTTP/2 `closeConnectionAfterAnswer` wraps
-that response's `end` and queues the same reset and resume from it, on
-`setImmediate`. Without that, a caller with no token could send a HEAD with
-a body it never ends and hold the stream and a window of its bytes until
-the server's own timeout.
+**An answer that ends with its headers** has no trailers, so nothing
+above applies to it. Nothing on the response object is replaced or wrapped;
+two more things cover these answers:
+
+- A 204, 205 or 304, or an answer ended with nothing written: the stream's
+  own `finish` follows it. On `setImmediate` from there the stream is reset
+  only if `stream.state.localClose` is 1, that is, if our side of the
+  stream is already closed. With trailers still to come it never is, so for
+  every other answer this does nothing and the `wantTrailers` path does the
+  work. (The stream's `finish` can't be the only trigger: for an answer
+  with a body it comes before the trailers, and a reset queued from it went
+  out before END_STREAM in the frame-reading test.)
+- A HEAD: Node gives no sign that its answer is out. The stream's `finish`
+  comes only as the stream closes, and there is no `wantTrailers`. So over
+  HTTP/2 `closeConnectionAfterAnswer` must be called for a HEAD *after*
+  the answer has been ended (it checks `res.writableEnded`, and does
+  nothing before). `answerAndClose` does that itself; graphql-surface,
+  which writes its own answers, does the same.
+
+Without these, a caller with no token could send a HEAD with a body it
+never ends and hold the stream and a window of its bytes until the server's
+own timeout.
 
 ### Not verified
 

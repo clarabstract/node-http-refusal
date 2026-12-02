@@ -11,9 +11,6 @@ import type { Socket } from 'node:net';
  */
 export const MAX_WAITING_REQUESTS = 8;
 
-/** The statuses whose answer Node's HTTP/2 ends with its headers, as it does a HEAD's. */
-const BODILESS = new Set([204, 205, 304]);
-
 /**
  * Destroys the connection once the answer now being written (which must carry
  * `Connection: close`) has been handed to the operating system. Nothing more
@@ -24,39 +21,39 @@ const BODILESS = new Set([204, 205, 304]);
  * ends: once the whole answer is written, a request still open is reset with
  * NO_ERROR (RFC 9113 section 8.1), which tells the client to send no more of
  * its body, and whatever of the body Node already holds is dropped. The
- * session stays open, and its other streams are untouched.
+ * session stays open, and its other streams are untouched. For a HEAD over
+ * HTTP/2, call this after the answer has been ended, not before: Node gives
+ * no sign that a HEAD's answer is out.
  */
 export function closeConnectionAfterAnswer(req: IncomingMessage, res: ServerResponse): void {
   if (req.httpVersionMajor === 2) {
     const stream = (res as unknown as Http2ServerResponse).stream;
     // Never stream.close() in the tick that ends the answer, or on process.nextTick after it: with the request
     // already ended and an empty answer, Node 26 aborts the process (Http2Stream::OnTrailers). Hence setImmediate.
-    let queued = false;
-    const endStream = () => {
-      if (queued) return;
-      queued = true;
+    const endStream = (unlessTrailersToCome = false) =>
       setImmediate(() => {
-        if (stream.destroyed) return;
+        if (stream.destroyed || (unlessTrailersToCome && stream.state.localClose !== 1)) return;
         // A request that has already ended has nothing left to stop.
         if (stream.state.remoteClose === 0) stream.close(constants.NGHTTP2_NO_ERROR);
         // Drops what of the body Node already holds, a flow-control window at most: Node never destroys a stream
         // whose paused request still holds part of its body.
         req.resume();
       });
-    };
-    // The answer ends with its trailers, which Node's compatibility response sends on setImmediate from its own
+    // A HEAD's answer ends with its headers and no event says so: the stream's 'finish' comes only as it closes.
+    // So for a HEAD this must be called once the answer has been ended, as answerAndClose does.
+    if (req.method === 'HEAD') {
+      if (res.writableEnded) endStream();
+      return;
+    }
+    // An answer that ended with its headers (a 204, 205 or 304, or one ended with nothing written) has no trailers
+    // and the stream's 'finish' follows it: our side of the stream is then closed, as it never is with trailers
+    // still to come.
+    stream.once('finish', () => endStream(true));
+    // Any other answer ends with its trailers, which Node's compatibility response sends on setImmediate from its own
     // 'wantTrailers' listener, added before this one; so this setImmediate runs after that, and the reset follows the
-    // whole answer. Node's docs don't promise that order (connect-node leans on it too); test/http2.test.ts pins it.
-    stream.once('wantTrailers', endStream);
-    // An answer that ends with its headers (to a HEAD, a 204, 205 or 304, or ended with nothing written) has no
-    // trailers, and a HEAD's has no 'finish' before its stream closes: its end() is the only sign that it is out.
-    const end = res.end;
-    res.end = function (this: ServerResponse, ...args: Parameters<typeof end>) {
-      const nothingWritten = !res.headersSent && (args[0] == null || typeof args[0] === 'function');
-      const result = end.apply(this, args);
-      if (nothingWritten || req.method === 'HEAD' || BODILESS.has(res.statusCode)) endStream();
-      return result;
-    } as typeof end;
+    // whole answer. ('finish' comes before the trailers: a reset queued from it overtakes them.) Node's docs don't
+    // promise that order (connect-node leans on it too); test/http2.test.ts pins it.
+    stream.once('wantTrailers', () => endStream());
     return;
   }
   const socket = req.socket;
@@ -130,4 +127,6 @@ export function answerAndClose(
   const length = typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength;
   res.writeHead(status, { ...headers, 'content-length': String(length), ...(req.httpVersionMajor === 2 ? {} : { connection: 'close' }) });
   res.end(req.method === 'HEAD' ? undefined : body);
+  // Over HTTP/2 a HEAD's stream can only be ended once its answer has been.
+  if (req.httpVersionMajor === 2 && req.method === 'HEAD') closeConnectionAfterAnswer(req, res);
 }
