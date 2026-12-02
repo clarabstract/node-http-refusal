@@ -57,7 +57,7 @@ const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
 - **`headersOf`** reads a request's headers by name, any case, joining a
   repeated one with `, `: the shape of a WHATWG `Headers` `get`.
 - **`hasBody`**: chunked, or a `Content-Length` other than 0.
-- **`sendContinueIfAsked`** sends `100 Continue` to an HTTP/1.1 request with
+- **`sendContinueIfAsked`** sends `100 Continue` to an HTTP/1.1 or HTTP/2 request with
   `Expect: 100-continue` (Node's own test), unless an answer has started.
   Route the server's `checkContinue` to the same listener as `request`, so
   Node sends none by itself, and call this once every check the headers
@@ -81,8 +81,79 @@ const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
   The host and every surface read the setting with it, so the default and
   the rule live here only.
 
-Only HTTP/1.1 is in view: over HTTP/2 a refusal would end the stream, not
-the connection.
+## HTTP/1.1 and HTTP/2
+
+The same functions serve both, telling them apart by the request's
+`httpVersionMajor`. Over HTTP/2 they take Node's compatibility request and
+response (`http2.createServer` with a `request` listener), and use only
+documented APIs. A service that serves both does it from one process, on two
+ports: `service-surfaces-host` has the listeners, the timeouts and the
+server's limits; this package only has what a refusal does.
+
+| | HTTP/1.1 | HTTP/2 |
+| --- | --- | --- |
+| `answerAndClose` | answers with `Connection: close`, then destroys the connection | answers with no `Connection` header (HTTP/2 forbids it), then resets the request's stream with `NO_ERROR` if the request is still open |
+| `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
+| `takeRequestInTurn` | one request at a time on a connection, at most 8 waiting | runs each stream at once: streams are independent, and the server's `maxConcurrentStreams` bounds them |
+| `sendContinueIfAsked` | `100 Continue` | the same |
+| everything else | | the same (`hasBody` still reads only `Content-Length` and `Transfer-Encoding`, so a body with no stated length on an HTTP/2 request isn't noticed) |
+
+**Why a refusal ends the connection on one and only the stream on the
+other.** An HTTP/1.1 connection carries one caller's requests one after
+another, and the only way to stop reading a body is to close it. An HTTP/2
+session carries many callers' calls at once (a proxy in front may put every
+caller on one), so closing it for one refusal would cut off the others. A
+stream can be ended by itself: the reset tells the client to send no more,
+flow control bounds what a well-behaved client can already have sent (one
+window, 64 KiB by default), and whatever a misbehaving client keeps sending
+on a stream that was reset is discarded by Node's protocol layer: it is
+never buffered and never handed to this code or the server's listener. So a
+refusal sends no GOAWAY, starts no timer and destroys no session. A flood of
+discarded bytes still costs the network and CPU of reading it; limiting
+volume is for whatever sits in front of the service.
+
+**When the reset is sent.** After the answer's last frame, the one that
+carries END_STREAM, and not before: a reset that overtakes it leaves the
+client with an answer that never ended, which RFC 9113 lets it treat as
+failed. Node's compatibility response ends every answer that can have a body
+with (empty) trailers, sent on `setImmediate` from its own `wantTrailers`
+listener; the reset is queued from the same event, on a `setImmediate` that
+runs after Node's. Node's docs don't promise that order (connect-node leans
+on the same one), so `test/http2.test.ts` pins it with a client that reads
+frames: the frame before each `RST_STREAM` carries END_STREAM, alone and
+many at once, with a body and without. Two things found on the way, on Node
+26:
+
+- Resetting on the stream's `finish` instead is wrong twice over: the reset
+  goes out before END_STREAM, and when the request had already been read to
+  its end Node destroys the stream at once and then **aborts the process**
+  on a failed native assertion (`Http2Stream::OnTrailers`,
+  `!this->is_destroyed()`). That was seen with a throwaway script (200
+  small requests, each read to its end and then refused with an empty
+  answer); the tests here don't reproduce the abort itself, only the order
+  that prevents it.
+- A stream that is reset while its request is paused with part of its body
+  unread and a reader attached is never destroyed by Node: its `close` never
+  comes and the server keeps it. Resuming the request after the reset drops
+  those bytes (one window at most) and lets it go; a test pins that.
+
+An answer that can have no body (to a HEAD, or a 204 or 304) ends with its
+headers, has no trailers, and is not followed by a reset. If such a
+request's client is still sending, flow control stops it at one window, and
+the stream lasts until the client ends it or the server's own timeout does.
+
+### Not verified
+
+- A platform's HTTP/2-only mode, such as Cloud Run with end-to-end HTTP/2:
+  nothing was deployed. (There, an HTTP liveness probe can't be used; see
+  the host's README.)
+- Clients other than Node's: the tests use Node's `http2` client. How
+  grpc-go, grpc-java, grpcurl, curl or a proxy treat an answer followed by
+  `RST_STREAM NO_ERROR` was not run; RFC 9113 section 8.1 describes it as
+  the way to stop a request body after a complete response.
+- A client that keeps sending on a reset stream is tested in the host
+  (`service-surfaces-host`, `test/db/http2.db.test.ts`), with frames written
+  by hand, on loopback only.
 
 ## Tests
 
@@ -91,5 +162,6 @@ npm install
 npm test        # builds, type-checks, runs every test
 ```
 
-The tests run each helper behind a real Node server on a loopback port,
-over raw sockets.
+The tests run each helper behind a real Node server on a loopback port:
+over raw sockets for HTTP/1.1, and with Node's `http2` client against
+`http2.createServer` for HTTP/2.

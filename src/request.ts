@@ -37,13 +37,13 @@ export function hasBody(req: IncomingMessage): boolean {
 const EXPECTS_CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
 
 /**
- * Sends `100 Continue` to an HTTP/1.1 request that asked for it, unless an
+ * Sends `100 Continue` to an HTTP/1.1 or HTTP/2 request that asked for it, unless an
  * answer has already been started. Call it once every check the headers
  * allow has passed: the server must route `checkContinue` to the same
  * listener as `request`, so that Node sends none by itself.
  */
 export function sendContinueIfAsked(req: IncomingMessage, res: ServerResponse): void {
-  if (req.httpVersion !== '1.1' || !EXPECTS_CONTINUE.test(req.headers.expect ?? '')) return;
+  if ((req.httpVersion !== '1.1' && req.httpVersionMajor !== 2) || !EXPECTS_CONTINUE.test(req.headers.expect ?? '')) return;
   if (res.headersSent || res.writableEnded) return;
   res.writeContinue();
 }
