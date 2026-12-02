@@ -101,7 +101,12 @@ describe('answerAndClose over HTTP/2', () => {
 
   // Pins the timing closeConnectionAfterAnswer leans on: the reset comes after the whole answer, END_STREAM included.
   it('ends the answer before it resets the stream: the frame before the reset carries END_STREAM, every time', async () => {
-    const server = await listenHttp2((req, res) => answerAndClose(req, res, 401, {}, req.url === '/empty' ? '' : '{"m":1}'));
+    const server = await listenHttp2((req, res) => {
+      // With a reader attached Node resets nothing by itself: every reset seen here is the helper's own.
+      req.on('data', () => {});
+      req.pause();
+      answerAndClose(req, res, 401, {}, req.url === '/empty' ? '' : '{"m":1}');
+    });
     const raw = await rawHttp2(server.port);
     try {
       const streams: number[] = [];
@@ -138,6 +143,49 @@ describe('answerAndClose over HTTP/2', () => {
     }
   });
 
+  it('resets, and lets go of, a request still open whose answer ends with its headers: a HEAD, a 204, a 304, nothing written', async () => {
+    const server = await listenHttp2((req, res) => {
+      if (req.headers[':path'] !== '/unread') {
+        req.on('data', () => {});
+        req.pause();
+      }
+      if (req.method === 'HEAD') return answerAndClose(req, res, 401, {}, 'refused');
+      closeConnectionAfterAnswer(req, res);
+      if (req.headers[':path'] === '/nothing') {
+        res.statusCode = 401;
+        res.end();
+        return;
+      }
+      res.writeHead(Number(req.headers[':path']!.slice(1)) || 204);
+      res.end();
+    });
+    const raw = await rawHttp2(server.port);
+    try {
+      const calls: [string, string][] = [['HEAD', '/'], ['HEAD', '/unread'], ['POST', '/204'], ['POST', '/304'], ['POST', '/nothing']];
+      const streams: number[] = [];
+      for (let round = 0; round < 30; round++) {
+        const id = 1 + 2 * round;
+        streams.push(id);
+        raw.open(id, ...calls[round % calls.length]!);
+        // A body under way, never ended.
+        raw.data(id, 16_384);
+        if (round < 15) await soon(() => raw.frames.some((f) => f.type === FRAME.RST_STREAM && f.streamId === id));
+      }
+      assert.ok(await soon(() => streams.every((id) => raw.frames.some((f) => f.type === FRAME.RST_STREAM && f.streamId === id))), 'every stream was reset');
+      for (const id of streams) {
+        const mine = raw.frames.filter((f) => f.streamId === id);
+        assert.deepEqual(mine.map((f) => f.type), [FRAME.HEADERS, FRAME.RST_STREAM], `stream ${id}: headers, then the reset`);
+        assert.equal(mine[0]!.flags & END_STREAM, END_STREAM, `stream ${id}: the headers end the answer`);
+        assert.equal(mine[1]!.payload.readUInt32BE(0), 0, `stream ${id}: NO_ERROR`);
+      }
+      assert.ok(await soon(() => server.open.size === 0), `the server still holds ${server.open.size} streams`);
+      assert.equal(raw.frames.some((f) => f.type === FRAME.GOAWAY), false, 'no GOAWAY');
+    } finally {
+      raw.close();
+      await server.close();
+    }
+  });
+
   it('delivers the whole answer before the reset, whatever its size', async () => {
     const big = 'b'.repeat(300_000);
     const server = await listenHttp2((req, res) => answerAndClose(req, res, 413, {}, req.url === '/big' ? big : 'small'));
@@ -153,8 +201,9 @@ describe('answerAndClose over HTTP/2', () => {
     }
   });
 
-  // On Node 26 a reset sent before the trailers can abort the whole process when the request was already read to
-  // its end (a failed native assertion in Http2Stream::OnTrailers); see the README. The shapes that did it:
+  // On Node 26 a stream.close() in the tick that ends the answer can abort the whole process when the request has
+  // already ended and the answer is empty (a failed native assertion in Http2Stream::OnTrailers); see the README.
+  // The shapes that did it:
   it('answers a request that has already ended, read or not, and lets go of it', async () => {
     const modes = ['unread', 'read to its end', 'paused with a reader'] as const;
     const server = await listenHttp2((req, res) => {

@@ -93,7 +93,7 @@ server's limits; this package only has what a refusal does.
 | | HTTP/1.1 | HTTP/2 |
 | --- | --- | --- |
 | `answerAndClose` | answers with `Connection: close`, then destroys the connection | answers with no `Connection` header (HTTP/2 forbids it), then resets the request's stream with `NO_ERROR` if the request is still open |
-| `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
+| `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included, whether that is on trailers or on the headers of a HEAD's answer): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
 | `takeRequestInTurn` | one request at a time on a connection, at most 8 waiting | runs each stream at once: streams are independent, and the server's `maxConcurrentStreams` bounds them |
 | `sendContinueIfAsked` | `100 Continue` | the same |
 | everything else | | the same (`hasBody` still reads only `Content-Length` and `Transfer-Encoding`, so a body with no stated length on an HTTP/2 request isn't noticed) |
@@ -121,26 +121,31 @@ listener; the reset is queued from the same event, on a `setImmediate` that
 runs after Node's. Node's docs don't promise that order (connect-node leans
 on the same one), so `test/http2.test.ts` pins it with a client that reads
 frames: the frame before each `RST_STREAM` carries END_STREAM, alone and
-many at once, with a body and without. Two things found on the way, on Node
-26:
+many at once, with a body and without (each request has a reader attached,
+so that Node resets nothing by itself and every reset seen is this
+package's). Two things found on the way, on Node 26:
 
-- Resetting on the stream's `finish` instead is wrong twice over: the reset
-  goes out before END_STREAM, and when the request had already been read to
-  its end Node destroys the stream at once and then **aborts the process**
-  on a failed native assertion (`Http2Stream::OnTrailers`,
-  `!this->is_destroyed()`). That was seen with a throwaway script (200
-  small requests, each read to its end and then refused with an empty
-  answer); the tests here don't reproduce the abort itself, only the order
-  that prevents it.
+- **Never `stream.close()` in the tick that ends the answer** (or on
+  `process.nextTick` after it). With the request already ended and an empty
+  answer, Node destroys the stream at once and then aborts the process on a
+  failed native assertion (`Http2Stream::OnTrailers`,
+  `!this->is_destroyed()`). A reset on `setImmediate` or later doesn't. The
+  abort was reproduced with throwaway scripts only; the tests here pin the
+  order, not the abort. (A reset on the stream's `finish` doesn't abort, but
+  it goes out before END_STREAM.)
 - A stream that is reset while its request is paused with part of its body
   unread and a reader attached is never destroyed by Node: its `close` never
   comes and the server keeps it. Resuming the request after the reset drops
   those bytes (one window at most) and lets it go; a test pins that.
 
-An answer that can have no body (to a HEAD, or a 204 or 304) ends with its
-headers, has no trailers, and is not followed by a reset. If such a
-request's client is still sending, flow control stops it at one window, and
-the stream lasts until the client ends it or the server's own timeout does.
+**An answer that ends with its headers** (to a HEAD, a 204, 205 or 304, or
+one ended with nothing written) has no trailers, and a HEAD's stream has no
+`finish` before it closes. For those the only sign that the answer is out is
+the call to `res.end()`, so over HTTP/2 `closeConnectionAfterAnswer` wraps
+that response's `end` and queues the same reset and resume from it, on
+`setImmediate`. Without that, a caller with no token could send a HEAD with
+a body it never ends and hold the stream and a window of its bytes until
+the server's own timeout.
 
 ### Not verified
 
