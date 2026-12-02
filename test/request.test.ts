@@ -6,7 +6,7 @@ import {
   hasBody,
   headersOf,
   readBody,
-  readMaxRequestBodySize,
+  isBodySizeLimit,
   requestPath,
   sendContinueIfAsked,
   DEFAULT_MAX_REQUEST_BODY_SIZE,
@@ -48,20 +48,11 @@ describe('hasBody', () => {
   });
 });
 
-describe('readMaxRequestBodySize', () => {
-  it('gives the setting, or 1 MiB when it is left out', () => {
-    const problems: string[] = [];
+describe('isBodySizeLimit', () => {
+  it('takes a whole number of bytes, at least 1, and nothing else', () => {
     assert.equal(DEFAULT_MAX_REQUEST_BODY_SIZE, 1024 * 1024);
-    assert.equal(readMaxRequestBodySize(undefined, problems), DEFAULT_MAX_REQUEST_BODY_SIZE);
-    assert.equal(readMaxRequestBodySize(1, problems), 1);
-    assert.deepEqual(problems, []);
-  });
-  it('adds a problem for anything but a whole number of bytes, at least 1', () => {
-    for (const given of [0, -1, 1.5, '10', Number.MAX_SAFE_INTEGER + 2]) {
-      const problems: string[] = [];
-      readMaxRequestBodySize(given, problems);
-      assert.deepEqual(problems, ['maxRequestBodySize must be a whole number of bytes, at least 1'], String(given));
-    }
+    for (const value of [1, 10, DEFAULT_MAX_REQUEST_BODY_SIZE]) assert.equal(isBodySizeLimit(value), true, String(value));
+    for (const value of [0, -1, 1.5, '10', undefined, null, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) assert.equal(isBodySizeLimit(value), false, String(value));
   });
 });
 

@@ -6,9 +6,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 /**
  * The path of a request target, to be compared exactly and case-sensitively:
  * only the query string is cut, nothing is decoded or normalised, so
- * `/%67raphql`, `//graphql`, `/graphql/` and `/GRAPHQL` are each their own
- * path. Only an origin-form target (starting with `/`) has a path; an
- * absolute-form target (`http://host/graphql`), `*` or none gets null.
+ * `/%69tems`, `//items`, `/items/` and `/ITEMS` are each their own path.
+ * Only an origin-form target (starting with `/`) has a path; an
+ * absolute-form target (`http://host/items`), `*` or none gets null.
  */
 export function requestPath(target: string | undefined): string | null {
   if (typeof target !== 'string' || target[0] !== '/') return null;
@@ -48,17 +48,12 @@ export function sendContinueIfAsked(req: IncomingMessage, res: ServerResponse): 
   res.writeContinue();
 }
 
-/** The largest request body a service accepts unless its settings say otherwise: 1 MiB. */
+/** The body size limit `admitRequest` uses when it is given none: 1 MiB. */
 export const DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 1024;
 
-/**
- * A `maxRequestBodySize` setting, or the default when it is left out. Adds a
- * line to `problems` unless it is a whole number of bytes, at least 1.
- */
-export function readMaxRequestBodySize(given: unknown, problems: string[]): number {
-  const size = given ?? DEFAULT_MAX_REQUEST_BODY_SIZE;
-  if (!Number.isSafeInteger(size) || (size as number) < 1) problems.push('maxRequestBodySize must be a whole number of bytes, at least 1');
-  return size as number;
+/** Whether `value` can be a body size limit: a whole number of bytes, at least 1. */
+export function isBodySizeLimit(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 1;
 }
 
 /** What `readBody` gives for a body over its limit. */

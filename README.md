@@ -3,17 +3,119 @@
 ![AI-DECLARATION: auto](https://img.shields.io/badge/䷼%20AI--DECLARATION-auto-ede9fe?labelColor=ede9fe)
 
 > **Status: vibecoded, not reviewed.** Written by Claude, an AI coding agent,
-> in one unattended session from a brief, by moving code out of sibling
-> packages that are themselves unreviewed; no human has read it. It has
-> tests over raw sockets, but treat it as unaudited: every surface of a
-> service refuses callers with it before reading their body. Details in
-> [AI-DECLARATION.md](AI-DECLARATION.md).
+> in unattended sessions from briefs; no human has read it. It has tests
+> over raw sockets and hand-written HTTP/2 frames, but treat it as
+> unaudited. Details in [AI-DECLARATION.md](AI-DECLARATION.md).
 
-Plain Node `http` helpers for refusing a request without reading its body,
-and for the checks that come before a body is read. No dependencies but
-Node; nothing here knows what the server serves.
+Refuse an HTTP request in Node without reading its body.
 
-## Exports
+A server that checks something before it accepts a request (a credential, a
+method, a content type, a size) should not have to take in a body it is
+about to turn away. Node's `http` and `http2` servers make that easy to get
+wrong: the body is already arriving when the listener runs; a keep-alive
+connection goes on reading it after the answer unless the connection is
+closed; requests pipelined behind a refused one are handed to the listener
+anyway; Node sends `100 Continue` by itself unless told not to; and on
+HTTP/2 the answer has to be followed by a stream reset, at the right moment.
+This package does those steps, in the right order, for a check you write.
+
+No dependencies but Node (22.15 or later). It knows nothing about what the
+server serves or how it decides.
+
+## `admitRequest`
+
+```ts
+import http from 'node:http';
+import { admitRequest } from 'node-http-refusal';
+
+const listener = async (req: http.IncomingMessage, res: http.ServerResponse) => {
+  const body = await admitRequest(req, res, {
+    check: (request) => (request.headers['x-api-key'] === process.env.API_KEY ? undefined : { status: 401, body: 'no key' }),
+    maxBodySize: 64 * 1024,
+  });
+  if (body === undefined) return; // refused and answered: nothing more to do
+  res.end(`got ${body.byteLength} bytes`);
+};
+const server = http.createServer(listener);
+server.on('checkContinue', listener); // so that 100 Continue waits for the check
+server.listen(8080);
+```
+
+```ts
+function admitRequest(req, res, options: AdmitOptions): Promise<Buffer | true | undefined>;
+
+interface AdmitOptions {
+  check(req: IncomingMessage): Refusal | undefined | void | Promise<Refusal | undefined | void>;
+  body?: 'read' | 'leave' | 'none'; // 'read' when left out
+  maxBodySize?: number;             // DEFAULT_MAX_REQUEST_BODY_SIZE (1 MiB) when left out
+  tooLarge?(req: IncomingMessage): Refusal; // a bare 413 when left out
+}
+interface Refusal {
+  status: number;
+  headers?: Readonly<Record<string, string>>;
+  body?: string | Uint8Array;
+}
+```
+
+It does these steps, in this order:
+
+1. **Waits for the request's turn** on its connection. Over HTTP/1.1 Node
+   hands pipelined requests to the listener before the one ahead is
+   answered; nothing queued behind a refusal is checked or run. (HTTP/2
+   streams are independent: each goes at once.)
+2. **Runs `check`**, with the request line and headers readable and the body
+   untouched. Return a `Refusal` to refuse, nothing to admit. It may be
+   async. It must not read the body.
+3. **A refusal is answered whole and the request ended**, with none of its
+   body read: over HTTP/1.1 with `Connection: close` and the connection
+   destroyed once the answer is written; over HTTP/2 with the stream reset
+   (`NO_ERROR`) after the answer, the session kept. A HEAD gets the headers
+   only, on either.
+4. **A body whose stated length is over `maxBodySize` is refused** the same
+   way, with `tooLarge`'s answer.
+5. **`100 Continue` is sent** if the request asked for it. Only now: a
+   client that waits for it never sends a body that would be refused.
+6. **The body is read**, and refused with `tooLarge`'s answer as soon as it
+   passes `maxBodySize`, whether or not its length was stated.
+
+It resolves with:
+
+- the body, a `Buffer` (empty when there is none), for an admitted request;
+- `true` for an admitted request with `body: 'leave'` or `'none'`;
+- `undefined` when the request has been dealt with and you must do nothing
+  more: it was refused, its client went away mid-body, or its connection
+  was dropped for holding more than `MAX_WAITING_REQUESTS` (8) in wait.
+
+It never settles for a request whose connection closes before its turn
+comes. If `check` throws, it rejects and nothing has been answered: answer
+it yourself (`answerAndClose` with a 500, say). It throws a `TypeError` for a
+`maxBodySize` that isn't a whole number of bytes, at least 1.
+
+**`body`** says what happens to an admitted request's body:
+
+- `'read'`: steps 4 to 6.
+- `'leave'`: steps 4 and 5, then the body is yours, or a library's, to read.
+  For a framework that reads the request itself.
+- `'none'`: the request takes no body (a GET, say). Nothing after step 3:
+  nothing is read and no `100 Continue` is sent. Refuse a request that has a
+  body in `check` (`hasBody`).
+
+**Why the check returns a refusal and not a boolean.** The answer to a
+refused request is the caller's (a 401 with a challenge, a 405 with `Allow`,
+a 415), so the check says what it is; the function only decides when and how
+it is sent. What the check learns on the way (who the caller is, which route
+matched) it keeps in variables of the enclosing function: there is no second
+return value to learn.
+
+**What you still have to do yourself:** route the server's `checkContinue`
+event to the same listener as `request`. Without that Node answers
+`Expect: 100-continue` itself, before the listener runs.
+
+## The pieces
+
+`admitRequest` is made of these, exported for a server that writes its
+answers some other way (through a framework, say) and has to do the steps
+itself:
 
 ```ts
 // Answering and closing
@@ -33,7 +135,7 @@ function answerMediaType(header: string | undefined, mediaTypes: readonly string
 // The body
 function readBody(req, limit: number): Promise<Buffer | typeof TOO_LARGE>;
 const TOO_LARGE: unique symbol;
-function readMaxRequestBodySize(given: unknown, problems: string[]): number;
+function isBodySizeLimit(value: unknown): value is number;
 const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
 ```
 
@@ -44,7 +146,8 @@ const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
   connection at once.
 - **`closeConnectionAfterAnswer`** is that last step alone, for an answer
   written some other way: it must carry `Connection: close`. A client still
-  sending its body may see a reset instead of the answer.
+  sending its body may see a reset instead of the answer. Over HTTP/2, for a
+  HEAD, call it after the answer has been ended (see below).
 - **`takeRequestInTurn`** runs `handle` only when it is the request's turn on
   its connection. Node hands pipelined requests to the server before the one
   ahead is answered; this holds each back until Node gives it the
@@ -57,41 +160,42 @@ const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
 - **`headersOf`** reads a request's headers by name, any case, joining a
   repeated one with `, `: the shape of a WHATWG `Headers` `get`.
 - **`hasBody`**: chunked, or a `Content-Length` other than 0.
-- **`sendContinueIfAsked`** sends `100 Continue` to an HTTP/1.1 or HTTP/2 request with
-  `Expect: 100-continue` (Node's own test), unless an answer has started.
-  Route the server's `checkContinue` to the same listener as `request`, so
-  Node sends none by itself, and call this once every check the headers
-  allow has passed.
+- **`sendContinueIfAsked`** sends `100 Continue` to an HTTP/1.1 or HTTP/2
+  request with `Expect: 100-continue` (Node's own test), unless an answer
+  has started.
 - **`utf8MediaType`**: a Content-Type's media type, lowercased, without
   parameters; null when absent or when it names a charset other than UTF-8.
 - **`answerMediaType`**: the first of `mediaTypes` (in the server's order of
   preference) that an Accept header lets the answer be, or null. For each,
   the most specific range covering it (`application/json`, then
   `application/*`, then `*/*`) must have a q above 0; a q that isn't a number
-  counts as 0. No header lets the answer be the first. A JSON endpoint passes
-  `['application/json']`; the GraphQL surface also passes
-  `application/graphql-response+json`.
+  counts as 0. No header lets the answer be the first.
 - **`readBody`** reads the body, or gives `TOO_LARGE` as soon as it passes
   `limit` bytes, whether or not a length was stated; reading then stops and
   the request is left paused for an answer that closes the connection. It
   rejects if the request closes before its body ends.
-- **`readMaxRequestBodySize`** reads a service's `maxRequestBodySize`
-  setting: `DEFAULT_MAX_REQUEST_BODY_SIZE` (1 MiB) when it is left out, and a
-  line added to `problems` unless it is a whole number of bytes, at least 1.
-  The host and every surface read the setting with it, so the default and
-  the rule live here only.
+- **`isBodySizeLimit`**: whether a value can be a body size limit, a whole
+  number of bytes, at least 1. For checking a setting before the server
+  starts.
+
+The two constants are defaults, not rules: `DEFAULT_MAX_REQUEST_BODY_SIZE`
+is what `admitRequest` uses when given no `maxBodySize`, and
+`MAX_WAITING_REQUESTS` is how many pipelined requests one connection may
+hold in wait (not configurable: a client that pipelines more than eight
+requests behind an unanswered one is not one worth keeping).
 
 ## HTTP/1.1 and HTTP/2
 
 The same functions serve both, telling them apart by the request's
 `httpVersionMajor`. Over HTTP/2 they take Node's compatibility request and
-response (`http2.createServer` with a `request` listener), and use only
-documented APIs. A service that serves both does it from one process, on two
-ports: `service-surfaces-host` has the listeners, the timeouts and the
-server's limits; this package only has what a refusal does.
+response (`http2.createServer` or `createSecureServer` with a `request`
+listener), and use only documented APIs. This package only has what a
+refusal does: the listeners, their timeouts and the server's limits
+(`maxConcurrentStreams` and the like) are the server's own.
 
 | | HTTP/1.1 | HTTP/2 |
 | --- | --- | --- |
+| `admitRequest` | the steps above | the same steps; a refusal ends the stream, not the session |
 | `answerAndClose` | answers with `Connection: close`, then destroys the connection | answers with no `Connection` header (HTTP/2 forbids it), then resets the request's stream with `NO_ERROR` if the request is still open |
 | `closeConnectionAfterAnswer` | destroys the connection once the answer is written | once the whole answer is written (its END_STREAM included, whether that is on trailers or on the headers; for a HEAD, call it after the answer is ended): resets the stream with `NO_ERROR` if the request hasn't ended, and drops what of the body Node already holds; the session stays open |
 | `takeRequestInTurn` | one request at a time on a connection, at most 8 waiting | runs each stream at once: streams are independent, and the server's `maxConcurrentStreams` bounds them |
@@ -154,10 +258,10 @@ two more things cover these answers:
   comes only as the stream closes, and there is no `wantTrailers`. So over
   HTTP/2 `closeConnectionAfterAnswer` must be called for a HEAD *after*
   the answer has been ended (it checks `res.writableEnded`, and does
-  nothing before). `answerAndClose` does that itself; graphql-surface,
-  which writes its own answers, does the same.
+  nothing before). `answerAndClose` does that itself, and so `admitRequest`
+  does: only a server that writes its own refusals has to know this.
 
-Without these, a caller with no token could send a HEAD with a body it
+Without these, a client being refused could send a HEAD with a body it
 never ends and hold the stream and a window of its bytes until the server's
 own timeout.
 
@@ -170,9 +274,9 @@ own timeout.
   grpc-go, grpc-java, grpcurl, curl or a proxy treat an answer followed by
   `RST_STREAM NO_ERROR` was not run; RFC 9113 section 8.1 describes it as
   the way to stop a request body after a complete response.
-- A client that keeps sending on a reset stream is tested in the host
-  (`service-surfaces-host`, `test/db/http2.db.test.ts`), with frames written
-  by hand, on loopback only.
+- A client that keeps sending on a reset stream is not tested in this
+  package. (A sibling package that serves through it, `service-surfaces-host`,
+  tests that with frames written by hand, on loopback only.)
 
 ## Tests
 
@@ -181,6 +285,6 @@ npm install
 npm test        # builds, type-checks, runs every test
 ```
 
-The tests run each helper behind a real Node server on a loopback port:
-over raw sockets for HTTP/1.1, and with Node's `http2` client against
-`http2.createServer` for HTTP/2.
+The tests run `admitRequest` and each helper behind a real Node server on a
+loopback port: over raw sockets for HTTP/1.1, and with Node's `http2` client
+or frames written by hand against `http2.createServer` for HTTP/2.

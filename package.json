@@ -2,7 +2,7 @@
   "name": "node-http-refusal",
   "version": "0.1.0",
   "private": true,
-  "description": "Plain Node http helpers for refusing a request without reading its body: answer and close, take pipelined requests in turn, read a body up to a limit, and the header checks that come first",
+  "description": "Refuse an HTTP request in Node without reading its body: one function that runs your check, then refuses and closes or sends 100 Continue and reads the body up to a limit, on HTTP/1.1 and HTTP/2",
   "type": "module",
   "engines": {
     "node": ">=22.15"

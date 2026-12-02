@@ -3,10 +3,11 @@ export {
   headersOf,
   hasBody,
   readBody,
-  readMaxRequestBodySize,
+  isBodySizeLimit,
   requestPath,
   sendContinueIfAsked,
   DEFAULT_MAX_REQUEST_BODY_SIZE,
   TOO_LARGE,
 } from './request.ts';
+export { admitRequest, type AdmitOptions, type Refusal } from './admit.ts';
 export { answerMediaType, utf8MediaType } from './media-type.ts';
