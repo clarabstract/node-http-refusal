@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { NodeRequest, NodeResponse } from './types.ts';
 
 // What can be learnt from a request before its body is read, and reading
 // the body up to a limit.
@@ -17,7 +18,7 @@ export function requestPath(target: string | undefined): string | null {
 }
 
 /** A request's headers read by name, in any case; a repeated header's values joined with `, `. A WHATWG `Headers` reads the same. */
-export function headersOf(req: IncomingMessage): { get(name: string): string | null } {
+export function headersOf(req: NodeRequest): { get(name: string): string | null } {
   return {
     get(name: string) {
       const value = req.headers[name.toLowerCase()];
@@ -28,7 +29,7 @@ export function headersOf(req: IncomingMessage): { get(name: string): string | n
 }
 
 /** Whether the request says it has a body: chunked, or a length other than 0. */
-export function hasBody(req: IncomingMessage): boolean {
+export function hasBody(req: NodeRequest): boolean {
   const length = req.headers['content-length'];
   return req.headers['transfer-encoding'] !== undefined || (length !== undefined && length !== '0');
 }
@@ -42,7 +43,8 @@ const EXPECTS_CONTINUE = /(?:^|\W)100-continue(?:$|\W)/i;
  * allow has passed: the server must route `checkContinue` to the same
  * listener as `request`, so that Node sends none by itself.
  */
-export function sendContinueIfAsked(req: IncomingMessage, res: ServerResponse): void {
+export function sendContinueIfAsked(req: NodeRequest, given: NodeResponse): void {
+  const res = given as ServerResponse;
   if ((req.httpVersion !== '1.1' && req.httpVersionMajor !== 2) || !EXPECTS_CONTINUE.test(req.headers.expect ?? '')) return;
   if (res.headersSent || res.writableEnded) return;
   res.writeContinue();
@@ -65,7 +67,8 @@ export const TOO_LARGE = Symbol('too large');
  * for an answer that closes the connection. Rejects if the request closes
  * before its body ends (the client went away).
  */
-export function readBody(req: IncomingMessage, limit: number): Promise<Buffer | typeof TOO_LARGE> {
+export function readBody(given: NodeRequest, limit: number): Promise<Buffer | typeof TOO_LARGE> {
+  const req = given as IncomingMessage;
   return new Promise((resolve, reject) => {
     if (req.destroyed) {
       reject(new Error('the request closed before its body was read'));

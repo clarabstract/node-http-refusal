@@ -19,8 +19,10 @@ anyway; Node sends `100 Continue` by itself unless told not to; and on
 HTTP/2 the answer has to be followed by a stream reset, at the right moment.
 This package does those steps, in the right order, for a check you write.
 
-No dependencies but Node (22.15 or later). It knows nothing about what the
-server serves or how it decides.
+No dependencies but Node. It has only been run on Node 26 (26.13):
+`package.json` allows 22.15 or later, but nothing older than 26 was tried,
+and parts of the HTTP/2 path lean on timing Node doesn't document (see
+below). It knows nothing about what the server serves or how it decides.
 
 ## `admitRequest`
 
@@ -28,12 +30,25 @@ server serves or how it decides.
 import http from 'node:http';
 import { admitRequest } from 'node-http-refusal';
 
+// Read the key once, at startup, and refuse to start without it: a check that
+// compares against an unset variable admits every request that sends no key.
+const API_KEY = process.env.API_KEY;
+if (!API_KEY) throw new Error('API_KEY is not set');
+
 const listener = async (req: http.IncomingMessage, res: http.ServerResponse) => {
-  const body = await admitRequest(req, res, {
-    check: (request) => (request.headers['x-api-key'] === process.env.API_KEY ? undefined : { status: 401, body: 'no key' }),
-    maxBodySize: 64 * 1024,
-  });
-  if (body === undefined) return; // refused and answered: nothing more to do
+  let body: Buffer | undefined;
+  try {
+    body = await admitRequest(req, res, {
+      check: (request) => (request.headers['x-api-key'] === API_KEY ? undefined : { status: 401, body: 'no key' }),
+      maxBodySize: 64 * 1024,
+    });
+  } catch (error) {
+    // The check failed. The request has already been answered (500) and
+    // closed: log it, and don't answer.
+    console.error('the check failed', error);
+    return;
+  }
+  if (body === undefined) return; // refused and answered, or gone: nothing more to do
   res.end(`got ${body.byteLength} bytes`);
 };
 const server = http.createServer(listener);
@@ -41,17 +56,38 @@ server.on('checkContinue', listener); // so that 100 Continue waits for the chec
 server.listen(8080);
 ```
 
+(A real key check would compare in constant time, with
+`crypto.timingSafeEqual`; left out to keep the example about the order.)
+
+Over HTTP/2 it is the same listener, wired the same way, with no casts:
+
 ```ts
-function admitRequest(req, res, options: AdmitOptions): Promise<Buffer | true | undefined>;
+import http2 from 'node:http2';
+
+const server = http2.createServer(); // or createSecureServer({ key, cert })
+server.on('request', listener);
+server.on('checkContinue', listener); // as above: without it Node sends 100 Continue itself
+server.listen(8443);
+```
+
+with the listener's parameters typed `NodeRequest` and `NodeResponse` (both
+exported) if it is to serve both.
+
+```ts
+function admitRequest(req: NodeRequest, res: NodeResponse, options: AdmitOptions): Promise<Buffer | true | undefined>;
+
+type NodeRequest = http.IncomingMessage | http2.Http2ServerRequest;
+type NodeResponse = http.ServerResponse | http2.Http2ServerResponse;
 
 interface AdmitOptions {
-  check(req: IncomingMessage): Refusal | undefined | void | Promise<Refusal | undefined | void>;
+  check(req): Refusal | undefined | void | Promise<Refusal | undefined | void>;
   body?: 'read' | 'leave' | 'none'; // 'read' when left out
   maxBodySize?: number;             // DEFAULT_MAX_REQUEST_BODY_SIZE (1 MiB) when left out
-  tooLarge?(req: IncomingMessage): Refusal; // a bare 413 when left out
+  tooLarge?(req): Refusal;          // a bare 413 when left out
+  failure?: Refusal;                // a bare 500 when left out
 }
 interface Refusal {
-  status: number;
+  status: number;                   // a whole number, 200 to 599
   headers?: Readonly<Record<string, string>>;
   body?: string | Uint8Array;
 }
@@ -64,8 +100,8 @@ It does these steps, in this order:
    answered; nothing queued behind a refusal is checked or run. (HTTP/2
    streams are independent: each goes at once.)
 2. **Runs `check`**, with the request line and headers readable and the body
-   untouched. Return a `Refusal` to refuse, nothing to admit. It may be
-   async. It must not read the body.
+   untouched. Return a `Refusal` to refuse, `undefined` (or nothing) to
+   admit. It may be async.
 3. **A refusal is answered whole and the request ended**, with none of its
    body read: over HTTP/1.1 with `Connection: close` and the connection
    destroyed once the answer is written; over HTTP/2 with the stream reset
@@ -83,22 +119,56 @@ It resolves with:
 - the body, a `Buffer` (empty when there is none), for an admitted request;
 - `true` for an admitted request with `body: 'leave'` or `'none'`;
 - `undefined` when the request has been dealt with and you must do nothing
-  more: it was refused, its client went away mid-body, or its connection
-  was dropped for holding more than `MAX_WAITING_REQUESTS` (8) in wait.
+  more: it was refused, its client went away while the check ran or
+  mid-body, or its connection was dropped for holding more than
+  `MAX_WAITING_REQUESTS` (8) in wait.
 
 It never settles for a request whose connection closes before its turn
-comes. If `check` throws, it rejects and nothing has been answered: answer
-it yourself (`answerAndClose` with a 500, say). It throws a `TypeError` for a
-`maxBodySize` that isn't a whole number of bytes, at least 1.
+comes.
+
+**The check.** Three rules, each there because breaking it lets a request
+through or leaves one hanging:
+
+- **Only `undefined` admits.** `false`, `null`, `0`, `''`, `true`, or an
+  object without a status from 200 to 599 is a failed check, never an
+  admission. A check written as `return isAllowed(req)` or
+  `return user && refusal` gives `false` or `null` exactly when something
+  is off, and admitting on those would fail open. `null` is treated like
+  `false`, not like `undefined`: it is what a lookup that found nothing
+  returns, and a function that simply returns nothing gives `undefined`.
+- **It must not answer the request itself** (no `res.writeHead`, `res.end`):
+  return the refusal. A check that has answered is treated as failed: the
+  request is not admitted, its connection (or stream) is destroyed, and
+  `admitRequest` rejects.
+- **It must not read the body.**
+
+**When the check fails**, that is when `check` or `tooLarge` throws, rejects
+or gives something that is neither a refusal nor `undefined`, `admitRequest`
+answers the request with `failure` (a bare 500 when left out), ends it the
+way it ends a refusal, and then rejects with the error. So a failing check
+never admits a request and never leaves one open, whether or not the
+rejection is caught; catch it to log it, and don't answer. An uncaught
+rejection in a listener is still an unhandled rejection, which ends a Node
+process by default: hence the `try` above. A `maxBodySize` that isn't a
+whole number of bytes, at least 1, also rejects (a `TypeError`), with
+nothing answered: check a setting with `isBodySizeLimit` at startup.
+
+**A refusal as it is written.** Header names go out in lowercase.
+`Content-Length` and `Connection` are set by this package, and those two and
+`Transfer-Encoding` are dropped from a refusal's `headers`, in any case. A
+204 or 304 is sent with no body and no `Content-Length`.
 
 **`body`** says what happens to an admitted request's body:
 
 - `'read'`: steps 4 to 6.
 - `'leave'`: steps 4 and 5, then the body is yours, or a library's, to read.
-  For a framework that reads the request itself.
+  For a framework that reads the request itself. **Only a stated length is
+  limited here.** A body with no stated length (chunked, or any HTTP/2 body
+  without `Content-Length`) is not: whatever reads it must stop at the
+  limit itself.
 - `'none'`: the request takes no body (a GET, say). Nothing after step 3:
-  nothing is read and no `100 Continue` is sent. Refuse a request that has a
-  body in `check` (`hasBody`).
+  nothing is read, no length is checked and no `100 Continue` is sent.
+  Refuse a request that has a body in `check` (`hasBody`).
 
 **Why the check returns a refusal and not a boolean.** The answer to a
 refused request is the caller's (a 401 with a challenge, a 405 with `Allow`,
@@ -108,14 +178,15 @@ matched) it keeps in variables of the enclosing function: there is no second
 return value to learn.
 
 **What you still have to do yourself:** route the server's `checkContinue`
-event to the same listener as `request`. Without that Node answers
-`Expect: 100-continue` itself, before the listener runs.
+event to the same listener as `request`, on HTTP/1.1 and HTTP/2 alike.
+Without that Node answers `Expect: 100-continue` itself, before the listener
+runs, and a client is told to send a body the check then refuses.
 
 ## The pieces
 
 `admitRequest` is made of these, exported for a server that writes its
 answers some other way (through a framework, say) and has to do the steps
-itself:
+itself. Each takes either kind of request and response.
 
 ```ts
 // Answering and closing
@@ -140,10 +211,13 @@ const DEFAULT_MAX_REQUEST_BODY_SIZE = 1048576; // 1 MiB
 ```
 
 - **`answerAndClose`** writes the status, headers and body with
-  `Content-Length` and `Connection: close` (headers only for a HEAD), then
-  destroys the connection once the answer is written, so nothing more of the
-  request is read. If an answer has already started, it destroys the
-  connection at once.
+  `Content-Length` and `Connection: close` (headers only for a HEAD; no body
+  and no `Content-Length` for a 204 or 304), then destroys the connection
+  once the answer is written, so nothing more of the request is read. Header
+  names are sent in lowercase, and `Content-Length`, `Connection` and
+  `Transfer-Encoding` among `headers` are dropped. If an answer has already
+  started, it destroys the connection at once. The status is not checked
+  here: Node throws for one it can't send.
 - **`closeConnectionAfterAnswer`** is that last step alone, for an answer
   written some other way: it must carry `Connection: close`. A client still
   sending its body may see a reset instead of the answer. Over HTTP/2, for a
@@ -267,16 +341,16 @@ own timeout.
 
 ### Not verified
 
+- Any Node but 26.
 - A platform's HTTP/2-only mode, such as Cloud Run with end-to-end HTTP/2:
-  nothing was deployed. (There, an HTTP liveness probe can't be used; see
-  the host's README.)
+  nothing was deployed.
+- TLS: every test is over cleartext, on loopback.
 - Clients other than Node's: the tests use Node's `http2` client. How
   grpc-go, grpc-java, grpcurl, curl or a proxy treat an answer followed by
   `RST_STREAM NO_ERROR` was not run; RFC 9113 section 8.1 describes it as
   the way to stop a request body after a complete response.
 - A client that keeps sending on a reset stream is not tested in this
-  package. (A sibling package that serves through it, `service-surfaces-host`,
-  tests that with frames written by hand, on loopback only.)
+  package.
 
 ## Tests
 

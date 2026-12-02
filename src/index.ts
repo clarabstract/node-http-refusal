@@ -11,3 +11,4 @@ export {
 } from './request.ts';
 export { admitRequest, type AdmitOptions, type Refusal } from './admit.ts';
 export { answerMediaType, utf8MediaType } from './media-type.ts';
+export type { NodeRequest, NodeResponse } from './types.ts';

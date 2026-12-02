@@ -4,7 +4,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http2 from 'node:http2';
 import { once } from 'node:events';
-import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Http2ServerRequest, Http2ServerResponse } from 'node:http2';
 import { answerAndClose, closeConnectionAfterAnswer, readBody, sendContinueIfAsked, takeRequestInTurn, MAX_WAITING_REQUESTS } from '../src/index.ts';
 import { END_STREAM, FRAME, http2Call, listenHttp2, rawHttp2 } from './support.ts';
 
@@ -19,7 +19,7 @@ async function soon(check: () => boolean): Promise<boolean> {
 
 /** `/refuse` is refused from its headers; anything else has its body read and echoed, after `x-delay` ms. */
 function refuseOrEcho(seen: { bodyBytes: number }) {
-  return (req: IncomingMessage, res: ServerResponse) => {
+  return (req: Http2ServerRequest, res: Http2ServerResponse) => {
     if (req.url === '/refuse') {
       answerAndClose(req, res, 401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer' }, '{"m":1}');
       // Read only from here on: what arrives once the answer has been handed over.

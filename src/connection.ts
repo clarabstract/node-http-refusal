@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { constants, type Http2ServerResponse } from 'node:http2';
 import type { Socket } from 'node:net';
+import type { NodeRequest, NodeResponse } from './types.ts';
 
 // How a connection ends after a refusal, and which requests a connection
 // takes.
@@ -25,9 +26,9 @@ export const MAX_WAITING_REQUESTS = 8;
  * HTTP/2, call this after the answer has been ended, not before: Node gives
  * no sign that a HEAD's answer is out.
  */
-export function closeConnectionAfterAnswer(req: IncomingMessage, res: ServerResponse): void {
+export function closeConnectionAfterAnswer(req: NodeRequest, res: NodeResponse): void {
   if (req.httpVersionMajor === 2) {
-    const stream = (res as unknown as Http2ServerResponse).stream;
+    const stream = (res as Http2ServerResponse).stream;
     // Never stream.close() in the tick that ends the answer, or on process.nextTick after it: with the request
     // already ended and an empty answer, Node 26 aborts the process (Http2Stream::OnTrailers). Hence setImmediate.
     const endStream = (unlessTrailersToCome = false) =>
@@ -58,7 +59,7 @@ export function closeConnectionAfterAnswer(req: IncomingMessage, res: ServerResp
   }
   const socket = req.socket;
   // Node's own 'finish' listener runs first and only starts a graceful close.
-  res.once('finish', () => socket.destroy());
+  (res as ServerResponse).once('finish', () => socket.destroy());
 }
 
 /** Requests waiting on each connection; a count, so a closed connection leaves nothing behind. */
@@ -77,8 +78,9 @@ const waiting = new WeakMap<Socket, number>();
  * HTTP/2 has no pipelining: its streams are independent, so each runs at
  * once. The server's `maxConcurrentStreams` bounds them.
  */
-export function takeRequestInTurn(req: IncomingMessage, res: ServerResponse, handle: () => void | Promise<void>): void | Promise<void> {
+export function takeRequestInTurn(req: NodeRequest, given: NodeResponse, handle: () => void | Promise<void>): void | Promise<void> {
   if (req.httpVersionMajor === 2) return handle();
+  const res = given as ServerResponse;
   const socket = req.socket as Socket;
   if (socket.destroyed) return;
   if (res.socket) return handle();
@@ -105,28 +107,42 @@ export function takeRequestInTurn(req: IncomingMessage, res: ServerResponse, han
  * Answers and ends the connection: writes `status`, `headers` and `body` with
  * `Content-Length` and `Connection: close`, then destroys the connection once
  * the answer is written, so nothing more of the request is read. A HEAD gets
- * the headers only. When an answer has already been started, the connection
- * is destroyed at once instead.
+ * the headers only, and a 204 or 304 no body and no `Content-Length`. Header
+ * names are sent in lowercase; `Content-Length`, `Connection` and
+ * `Transfer-Encoding` among `headers` are dropped, in any case. When an
+ * answer has already been started, the connection is destroyed at once
+ * instead.
  *
  * Over HTTP/2 it ends the request's stream where HTTP/1.1 ends the
  * connection (see `closeConnectionAfterAnswer`), and sends no `Connection`
  * header, which HTTP/2 forbids.
  */
 export function answerAndClose(
-  req: IncomingMessage,
-  res: ServerResponse,
+  req: NodeRequest,
+  given: NodeResponse,
   status: number,
   headers: Readonly<Record<string, string>> = {},
   body: string | Uint8Array = '',
 ): void {
+  const res = given as ServerResponse;
   if (res.headersSent || res.writableEnded || res.destroyed) {
     res.destroy();
     return;
   }
   closeConnectionAfterAnswer(req, res);
-  const length = typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength;
-  res.writeHead(status, { ...headers, 'content-length': String(length), ...(req.httpVersionMajor === 2 ? {} : { connection: 'close' }) });
-  res.end(req.method === 'HEAD' ? undefined : body);
+  // The caller's headers by lowercase name, without the three this function decides: a second Content-Length or
+  // Connection in another case would go out beside ours.
+  const sent: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (lower !== 'content-length' && lower !== 'connection' && lower !== 'transfer-encoding') sent[lower] = value;
+  }
+  // A 204 or 304 has no body, and says nothing of one.
+  const bodiless = status === 204 || status === 304;
+  if (!bodiless) sent['content-length'] = String(typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength);
+  if (req.httpVersionMajor !== 2) sent['connection'] = 'close';
+  res.writeHead(status, sent);
+  res.end(bodiless || req.method === 'HEAD' ? undefined : body);
   // Over HTTP/2 a HEAD's stream can only be ended once its answer has been.
   if (req.httpVersionMajor === 2 && req.method === 'HEAD') closeConnectionAfterAnswer(req, res);
 }

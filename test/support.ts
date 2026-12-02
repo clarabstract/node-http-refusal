@@ -65,7 +65,7 @@ export const head = (method: string, path: string, headers: Record<string, strin
     .join('')}\r\n`;
 
 /** An HTTP/2 server (cleartext, prior knowledge) on a free loopback port that sends both `request` and `checkContinue` to `listener`, through Node's compatibility API. */
-export async function listenHttp2(listener: http.RequestListener): Promise<Listening & { sessions: http2.ServerHttp2Session[]; open: Set<http2.ServerHttp2Stream> }> {
+export async function listenHttp2(listener: (req: http2.Http2ServerRequest, res: http2.Http2ServerResponse) => void): Promise<Listening & { sessions: http2.ServerHttp2Session[]; open: Set<http2.ServerHttp2Stream> }> {
   const server = http2.createServer();
   const sessions: http2.ServerHttp2Session[] = [];
   server.on('session', (session) => sessions.push(session));
@@ -75,8 +75,8 @@ export async function listenHttp2(listener: http.RequestListener): Promise<Liste
     open.add(stream);
     stream.once('close', () => open.delete(stream));
   });
-  server.on('request', listener as never);
-  server.on('checkContinue', listener as never);
+  server.on('request', listener);
+  server.on('checkContinue', listener);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   return {
     port: (server.address() as AddressInfo).port,

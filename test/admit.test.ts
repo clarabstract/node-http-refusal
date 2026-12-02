@@ -2,10 +2,11 @@
 // with Node's http2 client (or frames by hand) for HTTP/2.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import type { ServerResponse } from 'node:http';
 import http2 from 'node:http2';
+import net from 'node:net';
 import { setTimeout as pause } from 'node:timers/promises';
-import type { IncomingMessage, ServerResponse } from 'node:http';
-import { admitRequest, readBody, type AdmitOptions } from '../src/index.ts';
+import { MAX_WAITING_REQUESTS, admitRequest, readBody, type AdmitOptions, type NodeRequest, type NodeResponse, type Refusal } from '../src/index.ts';
 import { END_STREAM, FRAME, exchange, head, http2Call, listen, listenHttp2, rawHttp2 } from './support.ts';
 
 const LIMIT = 10;
@@ -23,7 +24,7 @@ interface Seen {
  * makes the check take 30 ms.
  */
 function echoIfAllowed(seen: Seen, options: Partial<AdmitOptions> = {}) {
-  return async (req: IncomingMessage, res: ServerResponse) => {
+  return async (req: NodeRequest, res: NodeResponse) => {
     let bodyBytes = 0;
     const emit = req.emit.bind(req);
     req.emit = ((event: string, ...args: unknown[]) => {
@@ -45,8 +46,10 @@ function echoIfAllowed(seen: Seen, options: Partial<AdmitOptions> = {}) {
     if (admitted === undefined) return;
     seen.events.push(`ran ${req.url}`);
     const body = Buffer.isBuffer(admitted) ? admitted : options.body === 'leave' ? ((await readBody(req, 1000)) as Buffer) : Buffer.from('no body');
-    res.writeHead(200, { 'content-length': String(body.byteLength) });
-    res.end(req.method === 'HEAD' ? undefined : body);
+    res.statusCode = 200;
+    res.setHeader('content-length', String(body.byteLength));
+    if (req.method === 'HEAD') res.end();
+    else res.end(body);
   };
 }
 
@@ -174,35 +177,6 @@ describe('admitRequest over HTTP/1.1', () => {
       await none.close();
     }
   });
-
-  it('throws for a limit that is not a whole number of bytes, and rejects, with nothing answered, when the check throws', async () => {
-    const outcomes: unknown[] = [];
-    const server = await listen((req, res) => {
-      try {
-        admitRequest(req, res, { check: () => undefined, maxBodySize: 0 });
-      } catch (error) {
-        outcomes.push(error);
-      }
-      admitRequest(req, res, {
-        check: () => {
-          throw new Error('the check broke');
-        },
-      }).then(undefined, (error: unknown) => {
-        outcomes.push(error, res.headersSent);
-        res.writeHead(500, { 'content-length': '0' }).end();
-      });
-    });
-    try {
-      const got = await exchange(server.port, [head('POST', '/a', { 'content-length': '0' })], 300);
-      assert.deepEqual(got.statuses, [500]);
-      assert.ok(outcomes[0] instanceof TypeError);
-      assert.match((outcomes[0] as Error).message, /maxBodySize must be a whole number of bytes, at least 1/);
-      assert.equal((outcomes[1] as Error).message, 'the check broke');
-      assert.equal(outcomes[2], false);
-    } finally {
-      await server.close();
-    }
-  });
 });
 
 describe('admitRequest over HTTP/2', () => {
@@ -317,6 +291,302 @@ describe('admitRequest over HTTP/2', () => {
     } finally {
       raw.close();
       await server.close();
+    }
+  });
+});
+
+describe('admitRequest when the check goes wrong, over HTTP/1.1', () => {
+  /** A server whose listener admits with `options` and records how each admitRequest settled. */
+  const settling = async (options: AdmitOptions, outcomes: unknown[]) =>
+    listen((req, res) => {
+      let returned: unknown;
+      try {
+        returned = admitRequest(req, res, options);
+      } catch (error) {
+        outcomes.push({ threw: error });
+        res.destroy();
+        return;
+      }
+      (returned as Promise<unknown>).then(
+        (admitted) => {
+          outcomes.push({ resolved: admitted });
+          if (admitted !== undefined) res.end('ADMITTED');
+        },
+        (error: unknown) => outcomes.push({ rejected: error, headersSentAlready: res.headersSent }),
+      );
+    });
+
+  it('admits on undefined only: false, null, 0, an empty string, true or a malformed refusal are a failed check, answered 500 and closed', async () => {
+    for (const value of [false, null, 0, '', Number.NaN, true, 'no', {}, { status: '401' }, { status: 99 }, { status: 600 }, { status: 401.5 }]) {
+      const outcomes: { rejected?: Error; headersSentAlready?: boolean }[] = [];
+      const server = await settling({ check: () => value as never }, outcomes);
+      try {
+        const got = await exchange(server.port, [head('POST', '/', { 'content-length': '2' }) + 'hi']);
+        const what = JSON.stringify(value) ?? String(value);
+        assert.deepEqual(got.statuses, [500], what);
+        assert.equal(got.closed, true, what);
+        assert.doesNotMatch(got.raw, /ADMITTED/, what);
+        assert.equal(outcomes.length, 1, what);
+        assert.ok(outcomes[0]!.rejected instanceof TypeError, what);
+        assert.match(outcomes[0]!.rejected.message, /check must give undefined to admit the request/);
+        assert.equal(outcomes[0]!.headersSentAlready, true, 'answered before it rejected');
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it('answers 500, or the failure it was given, and closes when the check throws or rejects; then rejects with the error', async () => {
+    const broke = new Error('the check broke');
+    const checks: AdmitOptions['check'][] = [
+      () => {
+        throw broke;
+      },
+      () => Promise.reject(broke),
+    ];
+    for (const check of checks) {
+      for (const failure of [undefined, { status: 503, headers: { 'retry-after': '5' }, body: 'later' }]) {
+        const outcomes: { rejected?: unknown }[] = [];
+        const server = await settling({ check, ...(failure ? { failure } : {}) }, outcomes);
+        try {
+          const got = await exchange(server.port, [head('POST', '/', { 'content-length': '100000' }) + 'x'.repeat(100)]);
+          assert.deepEqual(got.statuses, [failure ? 503 : 500]);
+          assert.equal(got.closed, true);
+          assert.match(got.raw, /connection: close\r\n/i);
+          if (failure) assert.match(got.raw, /retry-after: 5\r\n[\s\S]*\r\n\r\nlater$/);
+          else assert.match(got.raw, /content-length: 0\r\n/);
+          assert.deepEqual(outcomes, [{ rejected: broke, headersSentAlready: true }]);
+        } finally {
+          await server.close();
+        }
+      }
+    }
+  });
+
+  it('rejects, admits nothing and drops the connection when the check has answered the request itself', async () => {
+    for (const answer of [(res: ServerResponse) => void res.end('mine'), (res: ServerResponse) => void res.writeHead(403)]) {
+      const outcomes: { rejected?: Error }[] = [];
+      let response!: ServerResponse;
+      const server = await listen((req, res) => {
+        response = res;
+        admitRequest(req, res, { check: () => answer(res) }).then(
+          () => outcomes.push({}),
+          (error: Error) => outcomes.push({ rejected: error }),
+        );
+      });
+      try {
+        const got = await exchange(server.port, [head('POST', '/', { 'content-length': '2' }) + 'hi']);
+        assert.equal(got.closed, true);
+        assert.match(outcomes[0]!.rejected!.message, /check must not answer the request itself/);
+        assert.equal(response.destroyed, true);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it('answers 500 when tooLarge gives something that is not a refusal, and rejects, never throws, for a limit that is not one', async () => {
+    const outcomes: { rejected?: Error; threw?: unknown }[] = [];
+    const bad = await settling({ check: () => undefined, maxBodySize: 5, tooLarge: () => ({ status: 99 }) }, outcomes);
+    const limits = await Promise.all([0, -1, 1.5, Number.NaN, Infinity].map((maxBodySize) => settling({ check: () => undefined, maxBodySize }, outcomes)));
+    try {
+      const got = await exchange(bad.port, [head('POST', '/', { 'content-length': '6' }) + 'sixsix']);
+      assert.deepEqual([got.statuses, got.closed], [[500], true]);
+      assert.match(outcomes[0]!.rejected!.message, /tooLarge must give a refusal/);
+      outcomes.length = 0;
+      for (const server of limits) await exchange(server.port, [head('GET', '/')], 100);
+      assert.equal(outcomes.length, 5);
+      for (const outcome of outcomes) {
+        assert.equal(outcome.threw, undefined, 'a promise came back');
+        assert.ok(outcome.rejected instanceof TypeError);
+        assert.match(outcome.rejected.message, /maxBodySize must be a whole number of bytes, at least 1/);
+      }
+    } finally {
+      await bad.close();
+      for (const server of limits) await server.close();
+    }
+  });
+});
+
+describe('admitRequest and a client that leaves, or sends too many, over HTTP/1.1', () => {
+  /** Sends `text`, then drops the connection after `afterMs`. */
+  const sendAndLeave = (port: number, text: string, afterMs: number) =>
+    new Promise<void>((resolve) => {
+      const socket = net.connect(port, '127.0.0.1');
+      socket.on('error', () => {});
+      socket.on('close', () => resolve());
+      socket.write(text);
+      setTimeout(() => socket.destroy(), afterMs);
+    });
+
+  it('resolves undefined, whatever the body mode, for a client that left while the check ran', async () => {
+    for (const body of ['read', 'leave', 'none'] as const) {
+      const settled: unknown[] = [];
+      const server = await listen((req, res) => {
+        void admitRequest(req, res, { body, check: () => pause(150) }).then((admitted) => settled.push(admitted));
+      });
+      try {
+        await sendAndLeave(server.port, head('POST', '/', { 'content-length': '2' }) + 'hi', 30);
+        await pause(250);
+        assert.deepEqual(settled, [undefined], body);
+      } finally {
+        await server.close();
+      }
+    }
+  });
+
+  it('resolves undefined, not an empty body, and destroys the response when the client leaves mid-body', async () => {
+    const settled: unknown[] = [];
+    let response: NodeResponse | undefined;
+    const server = await listen((req, res) => {
+      response = res;
+      void admitRequest(req, res, { check: () => undefined, maxBodySize: 1000 }).then((admitted) => settled.push(admitted));
+    });
+    try {
+      await sendAndLeave(server.port, head('POST', '/', { 'content-length': '500' }) + 'only some of it', 50);
+      await pause(100);
+      assert.deepEqual(settled, [undefined]);
+      assert.equal((response as { destroyed?: boolean }).destroyed, true);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('resolves undefined for the request that is one too many in wait, as its connection is dropped', async () => {
+    const settled = new Map<string, unknown>();
+    const server = await listen((req, res) => {
+      void admitRequest(req, res, { body: 'none', check: () => pause(req.url === '/0' ? 300 : 0) }).then((admitted) => {
+        settled.set(req.url!, admitted);
+        if (admitted) res.end(req.url);
+      });
+    });
+    try {
+      // One being checked, MAX_WAITING_REQUESTS behind it, and one more.
+      const requests = Array.from({ length: MAX_WAITING_REQUESTS + 2 }, (_, i) => head('GET', `/${i}`)).join('');
+      const got = await exchange(server.port, [requests], 600);
+      assert.equal(got.closed, true, 'the connection was dropped');
+      assert.deepEqual(got.statuses, [], 'unanswered');
+      await pause(400);
+      assert.equal(settled.has(`/${MAX_WAITING_REQUESTS + 1}`), true, 'the one too many settled');
+      assert.equal(settled.get(`/${MAX_WAITING_REQUESTS + 1}`), undefined);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("checks no stated length with body: 'none'", async () => {
+    const seen = newSeen();
+    const server = await listen(echoIfAllowed(seen, { body: 'none' }));
+    try {
+      const got = await exchange(server.port, [head('GET', '/a', { ...AUTH, 'content-length': String(LIMIT + 1) }) + 'x'.repeat(LIMIT + 1)], 300);
+      assert.deepEqual(got.statuses.slice(0, 1), [200], 'admitted: a body on such a request is for the check to refuse');
+    } finally {
+      await server.close();
+    }
+  });
+});
+
+describe('a refusal as it is written', () => {
+  const refusing = (refusal: Refusal) => (req: NodeRequest, res: NodeResponse) => void admitRequest(req, res, { check: () => refusal });
+
+  it("sets Content-Length and Connection once, whatever the case of the caller's headers, and drops Transfer-Encoding", async () => {
+    const refusal = { status: 401, headers: { 'Content-Type': 'text/plain', 'Content-Length': '999', Connection: 'keep-alive', 'Transfer-Encoding': 'chunked', 'X-Why': 'because' }, body: 'no' };
+    const server = await listen(refusing(refusal));
+    const server2 = await listenHttp2(refusing(refusal));
+    const session = http2.connect(`http://127.0.0.1:${server2.port}`);
+    const warnings: string[] = [];
+    const onWarning = (warning: Error) => warnings.push(warning.message);
+    process.on('warning', onWarning);
+    try {
+      const got = await exchange(server.port, [head('POST', '/', { 'content-length': '0' })]);
+      const lines = got.raw.split('\r\n').map((line) => line.toLowerCase()).filter((line) => !line.startsWith('date:'));
+      assert.deepEqual(lines, ['http/1.1 401 unauthorized', 'content-type: text/plain', 'x-why: because', 'content-length: 2', 'connection: close', '', 'no']);
+      assert.equal(got.closed, true);
+      const over2 = await http2Call(session, {}, { body: 'x', keepOpen: true });
+      const headers = Object.fromEntries(Object.entries(over2.headers).filter(([name]) => name !== 'date'));
+      assert.deepEqual(headers, { ':status': 401, 'content-type': 'text/plain', 'x-why': 'because', 'content-length': '2' });
+      assert.deepEqual([over2.body, over2.rstCode], ['no', 0]);
+      await pause(20);
+      assert.deepEqual(warnings, [], 'Node had no connection-specific header to warn about');
+    } finally {
+      process.off('warning', onWarning);
+      session.destroy();
+      await server.close();
+      await server2.close();
+    }
+  });
+
+  it('sends a 204 or 304 with no body and no Content-Length, and still closes', async () => {
+    for (const status of [204, 304]) {
+      const refusal = { status, headers: { etag: '"1"' }, body: 'not sent' };
+      const server = await listen(refusing(refusal));
+      const server2 = await listenHttp2(refusing(refusal));
+      const session = http2.connect(`http://127.0.0.1:${server2.port}`);
+      try {
+        const got = await exchange(server.port, [head('GET', '/')]);
+        assert.deepEqual(got.statuses, [status]);
+        assert.doesNotMatch(got.raw, /content-length/i);
+        assert.match(got.raw, /etag: "1"\r\n/);
+        assert.match(got.raw, /connection: close\r\n/i);
+        assert.match(got.raw, /\r\n\r\n$/, 'no body');
+        assert.equal(got.closed, true);
+        const over2 = await http2Call(session, {}, { body: 'x', keepOpen: true });
+        assert.deepEqual([over2.status, over2.body, over2.headers['content-length'], over2.rstCode], [status, '', undefined, 0]);
+      } finally {
+        session.destroy();
+        await server.close();
+        await server2.close();
+      }
+    }
+  });
+});
+
+describe('admitRequest and a failing check or a leaving client, over HTTP/2', () => {
+  it('answers 500 on the stream and resets it when the check throws, keeps the session, and rejects with the error', async () => {
+    const broke = new Error('the check broke');
+    const rejected: unknown[] = [];
+    const server = await listenHttp2((req, res) => {
+      if (req.url === '/ok') return void admitRequest(req, res, { check: () => undefined }).then(() => res.end('ok'));
+      admitRequest(req, res, { check: () => (req.url === '/false' ? (false as never) : Promise.reject(broke)) }).then(
+        () => res.end('ADMITTED'),
+        (error: unknown) => rejected.push(error),
+      );
+    });
+    const session = http2.connect(`http://127.0.0.1:${server.port}`);
+    try {
+      const thrown = await http2Call(session, { ':path': '/throws' }, { body: 'x', keepOpen: true });
+      assert.deepEqual([thrown.status, thrown.body, thrown.rstCode], [500, '', 0]);
+      const falsy = await http2Call(session, { ':path': '/false' }, { body: 'x', keepOpen: true });
+      assert.deepEqual([falsy.status, falsy.body, falsy.rstCode], [500, '', 0]);
+      assert.equal(rejected[0], broke);
+      assert.ok(rejected[1] instanceof TypeError);
+      assert.equal(session.closed || session.destroyed, false);
+      assert.equal((await http2Call(session, { ':path': '/ok' }, { body: 'x' })).body, 'ok');
+    } finally {
+      session.destroy();
+      await server.close();
+    }
+  });
+
+  it('resolves undefined, whatever the body mode, for a call the client reset while the check ran', async () => {
+    for (const body of ['read', 'leave', 'none'] as const) {
+      const settled: unknown[] = [];
+      const server = await listenHttp2((req, res) => {
+        void admitRequest(req, res, { body, check: () => pause(150) }).then((admitted) => settled.push(admitted));
+      });
+      const session = http2.connect(`http://127.0.0.1:${server.port}`);
+      try {
+        const stream = session.request({ ':method': 'POST', ':path': '/' });
+        stream.on('error', () => {});
+        stream.write('some');
+        await pause(30);
+        stream.close(http2.constants.NGHTTP2_CANCEL);
+        await pause(250);
+        assert.deepEqual(settled, [undefined], body);
+      } finally {
+        session.destroy();
+        await server.close();
+      }
     }
   });
 });
