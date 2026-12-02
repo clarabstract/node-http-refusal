@@ -1,0 +1,29 @@
+{
+  "name": "node-http-refusal",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Plain Node http helpers for refusing a request without reading its body: answer and close, take pipelined requests in turn, read a body up to a limit, and the header checks that come first",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3"
+  }
+}

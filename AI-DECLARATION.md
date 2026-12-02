@@ -1,0 +1,17 @@
+---
+version: "0.1.2"
+level: auto
+processes:
+  design: copilot
+  implementation: auto
+  testing: auto
+  documentation: auto
+---
+
+This format is based on [AI-DECLARATION.md](https://ai-declaration.md/en/0.1.2).
+
+## Notes
+
+- Written by Claude (Opus 5.5), an AI coding agent, in one unattended session from a brief: a consolidation pass that moved the plain-HTTP helpers four surfaces and the host had each copied (from `graphql-surface`, `rest-surface`, `jsonrpc-surface`, `mcp-tools-surface`, `connect-surface` and `service-surfaces-host`, all themselves unreviewed) into one package, picking one version of each. Nobody has reviewed the code.
+- What checks exist: unit tests behind a real Node server over raw sockets: an answer that closes the connection without reading the body, a HEAD answered with headers only, a second answer after one has started, pipelined requests run in turn (eight waiting run in order, nine drop the connection, nothing runs behind a refusal), a body read to exactly its limit, a chunked body stopped at the limit, a client going away mid-body, `100 Continue` only when asked; and the path, header, media type and Accept rules. The surfaces' own tests exercise the same helpers through their endpoints.
+- What doesn't: no human code review, no security audit, no fuzzing, no load test, no HTTP/2 or TLS.
