@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Refuse an HTTP request in Node without reading its body: one function that runs your check, then refuses and closes or sends 100 Continue and reads the body up to a limit, on HTTP/1.1 and HTTP/2",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.15"
